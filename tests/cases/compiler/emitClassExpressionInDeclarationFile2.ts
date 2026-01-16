@@ -27,3 +27,9 @@ const test = new Test();
 
 Test.getTags()
 test.tags();
+
+export class Test2 {
+  nested = class {
+    private prop = 42;
+  }
+}
