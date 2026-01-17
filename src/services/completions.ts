@@ -232,6 +232,7 @@ import {
     isPropertyAssignment,
     isPropertyDeclaration,
     isPropertyNameLiteral,
+    isQualifiedName,
     isRegularExpressionLiteral,
     isSetAccessorDeclaration,
     isShorthandPropertyAssignment,
@@ -256,9 +257,11 @@ import {
     isTypeOnlyImportDeclaration,
     isTypeOnlyImportOrExportDeclaration,
     isTypeParameterDeclaration,
+    isTypeReferenceNode,
     isValidTypeOnlyAliasUseSite,
     isVariableDeclaration,
     isVariableLike,
+    JSDoc,
     JsDoc,
     JSDocImportTag,
     JSDocParameterTag,
@@ -316,6 +319,7 @@ import {
     or,
     ParameterDeclaration,
     ParenthesizedTypeNode,
+    parseIsolatedJSDocComment,
     positionBelongsToNode,
     positionIsASICandidate,
     positionsAreOnSameLine,
@@ -3321,6 +3325,9 @@ function getCompletionData(
     let insideJsDocTagTypeExpression = false;
     let insideJsDocImportTag = false;
     let isInSnippetScope = false;
+    // For orphaned JSDoc with qualified name (e.g., t. in function foo(/** @type {t.} */) {})
+    // we need to track the left identifier text to enable member completions. See #62281.
+    let orphanedJsDocQualifiedNameLeft: Identifier | undefined;
     if (insideComment) {
         if (hasDocComment(sourceFile, position)) {
             if (sourceFile.text.charCodeAt(position - 1) === CharacterCodes.at) {
@@ -3382,12 +3389,55 @@ function getCompletionData(
                 }
             }
         }
+        else {
+            // Fallback: Handle orphaned JSDoc comments not attached to any AST node.
+            // For example: function foo(/** @type {t.} */) {} - no parameter name means
+            // the parser creates 0 parameters and the JSDoc is not attached. See #62281.
+            const commentText = sourceFile.text.substring(insideComment.pos, insideComment.end);
+            const parsed = parseIsolatedJSDocComment(commentText);
+            if (parsed?.jsDoc?.tags) {
+                const posInComment = position - insideComment.pos;
+                for (const parsedTag of parsed.jsDoc.tags) {
+                    const typeExpression = tryGetTypeExpressionFromTag(parsedTag);
+                    if (!typeExpression || typeExpression.pos >= posInComment || posInComment > typeExpression.end) {
+                        continue;
+                    }
+                    insideJsDocTagTypeExpression = true;
+
+                    // For member completions after a dot (e.g., t.), find the namespace identifier
+                    if (typeExpression.kind === SyntaxKind.JSDocTypeExpression) {
+                        const typeNode = typeExpression.type;
+                        if (isTypeReferenceNode(typeNode) && isQualifiedName(typeNode.typeName) && posInComment > typeNode.typeName.left.end && isIdentifier(typeNode.typeName.left)) {
+                            const leftText = commentText.substring(typeNode.typeName.left.pos, typeNode.typeName.left.end);
+                            orphanedJsDocQualifiedNameLeft = findJsDocImportNamespaceIdentifier(sourceFile, leftText);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
 
         if (!insideJsDocTagTypeExpression && !insideJsDocImportTag) {
             // Proceed if the current position is in jsDoc tag expression; otherwise it is a normal
             // comment or the plain text part of a jsDoc comment, so no completion should be available
             log("Returning an empty list because completion was inside a regular comment or plain text part of a JsDoc comment.");
             return undefined;
+        }
+    }
+    else {
+        // Handle inline JSDoc on function parameters. For these, isInComment returns undefined
+        // but we can still find a JSDocTag ancestor from the currentToken. See #62281.
+        const tag = getJsDocTagAtPosition(currentToken, position);
+        if (tag) {
+            if (isJSDocImportTag(tag)) {
+                insideJsDocImportTag = true;
+            }
+            else {
+                const typeExpression = tryGetTypeExpressionFromTag(tag);
+                if (typeExpression && isCurrentlyEditingNode(typeExpression)) {
+                    insideJsDocTagTypeExpression = true;
+                }
+            }
         }
     }
 
@@ -3440,7 +3490,8 @@ function getCompletionData(
             isNewIdentifierLocation = importStatementCompletionInfo.isNewIdentifierLocation;
         }
         // Bail out if this is a known invalid completion location
-        if (!importStatementCompletionInfo.replacementSpan && isCompletionListBlocker(contextToken)) {
+        // Skip the blocker check if we're inside a JSDoc type expression (including orphaned JSDoc). See #62281.
+        if (!importStatementCompletionInfo.replacementSpan && !insideJsDocTagTypeExpression && !insideJsDocImportTag && isCompletionListBlocker(contextToken)) {
             log("Returning an empty list because completion was requested in an invalid position.");
             return keywordFilters
                 ? keywordCompletionData(keywordFilters, isJsOnlyLocation, computeCommitCharactersAndIsNewIdentifier().isNewIdentifierLocation)
@@ -3580,6 +3631,13 @@ function getCompletionData(
         }
     }
 
+    // Handle orphaned JSDoc with qualified name (e.g., function foo(/** @type {t.} */) {}).
+    // We found the left identifier's AST node earlier; now use it for member completions.
+    if (orphanedJsDocQualifiedNameLeft) {
+        isRightOfDot = true;
+        node = orphanedJsDocQualifiedNameLeft;
+    }
+
     const semanticStart = timestamp();
     let completionKind = CompletionKind.None;
     let hasUnresolvedAutoImports = false;
@@ -3700,6 +3758,27 @@ function getCompletionData(
         }
         if (isJSDocAugmentsTag(tag) || isJSDocImplementsTag(tag)) {
             return tag.class;
+        }
+        return undefined;
+    }
+
+    /**
+     * Find a JSDocImportTag in the source file that creates a namespace with the given name.
+     * Used to enable member completions for orphaned JSDoc comments. See #62281.
+     */
+    function findJsDocImportNamespaceIdentifier(sf: SourceFile, namespaceName: string): Identifier | undefined {
+        for (const statement of sf.statements) {
+            const jsDocNodes = (statement as Node & { jsDoc?: JSDoc[]; }).jsDoc;
+            for (const jsDoc of jsDocNodes ?? []) {
+                for (const tag of jsDoc.tags ?? []) {
+                    if (isJSDocImportTag(tag)) {
+                        const bindings = tag.importClause?.namedBindings;
+                        if (bindings && isNamespaceImport(bindings) && bindings.name.text === namespaceName) {
+                            return bindings.name;
+                        }
+                    }
+                }
+            }
         }
         return undefined;
     }
